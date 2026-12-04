@@ -1,31 +1,43 @@
 """Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot of game records and writes a ranked shortlist of at most
-10 eligible games (under 25,000 total visits) expected to pass 100,000 visits
-within the 30 days after the snapshot, likeliest first.
+Reads one snapshot of game records and writes a ranked list of at most
+10 eligible games (under 25,000 total visits) expected to pass 100,000
+total visits within the 30 days after the snapshot, likeliest first.
 
-Method (fitted on the 12 public practice snapshots):
-  * Steady growers are the reliable core: a game's sustained growth is the
-    Theil-Sen slope of log daily visits over the full 14 days, capped by the
-    last-7-days slope so a short recent surge cannot fake a trend.
-  * A fading spike is caught separately: when the last 5 days peak far above
-    the last day and are falling, the game is treated as flat at its last
-    day's level instead of as a grower.
-  * New launches (5 or fewer nonzero days) are ranked in a second tier with
-    their slope heavily shrunk: a 2-day rise says far less than a 14-day one.
-  * Favorites share nudges the growth rate up or down (staying power).
-  * Each game's next 30 days are projected with growth that decays a little
-    each day; only games projected to reach 100,000 total visits are listed.
-  * A week whose whole platform drifts down is a week where nothing breaks
-    out: when the platform-wide daily total falls, the answer is empty.
+Method
+------
+1.  Sustained growth: the Theil-Sen slope of log daily visits over the
+    14 days before the snapshot, capped by the same slope over the last
+    7 days (a recent slowdown caps the estimate).
+2.  Fading-spike check: if a single day in the last 5 jumped to more
+    than four times the day before it and the last day is already
+    falling from the peak that followed, the game is treated as flat
+    at its pre-jump level (slope zero), not at its spiked level.
+3.  New launches (at most 5 nonzero days) form a second tier: their
+    slope is shrunk by (n - 1) / (n + 6), where n is the number of
+    nonzero days, and at most 3 of them may appear in the final 10.
+4.  Staying power: a game's favorites share (favorites / visits),
+    measured against the median share of eligible games, nudges its
+    growth up or down.
+5.  Projection: each game's daily visits are projected 30 days ahead
+    with the growth rate decaying by a factor of 0.97 per day, from the
+    median of the last 3 days as the current level. Only games
+    projected to reach at least 100,000 total visits — the breakout
+    bar itself — are listed, so a game must clear the bar on its
+    projection, not merely come close.
+6.  Week gate: if the platform-wide drift of total daily visits over
+    the snapshot window is under 7%, the week is judged a no-breakout
+    week and the answer is an empty list.
 
-Pure Python standard library. Deterministic: same input bytes give same
-output bytes. No network, no randomness.
+Pure Python standard library only. Deterministic: identical bytes on
+re-runs. Runs in well under 2 seconds per snapshot.
 
-Usage (as the grader runs it): python3 main.py
-  Reads every *.in file in $MAKEFUN_INPUT_DIR (default /input) and writes
-  the matching *.out file to $MAKEFUN_OUTPUT_DIR (default /output).
-  For local testing: python3 main.py <input.in> <output.out>
+Usage
+-----
+    python3 main.py <snapshot.in> <answer.out>
+    python3 main.py            # batch mode: $MAKEFUN_INPUT_DIR/*.in
+                               # -> $MAKEFUN_OUTPUT_DIR/*.out
+                               # (defaults /input and /output)
 """
 
 import json
@@ -34,171 +46,190 @@ import os
 import statistics
 import sys
 
-# Tuned constants (see README for how they were chosen).
-TARGET_VISITS = 100000
-ELIGIBLE_MAX = 25000
-GATE = 90000.0          # projected total a game must reach to be listed
-GROWTH_CAP = 0.18       # max sustained daily log-growth rate
-GROWTH_DECAY = 0.97     # growth fades by this factor each projected day
-FAV_WEIGHT = 0.6        # favorites-share adjustment to the growth rate
-YOUNG_CAP = 0.25        # max raw slope credited to a young launch
-SHRINK_K = 6            # shrinkage of a young launch's slope: (n-1)/(n+K)
-FADE_RATIO = 2.0        # last-5-days peak vs last day that marks a fading spike
-FADE_SLOPE = -0.12      # last-5-days slope below which a spike counts as fading
-WEEK_GATE = 0.07        # platform drift below which the week is a no-breakout week
-MIN_GAMES_FOR_WEEK_GATE = 50
+R_CAP = 0.18            # cap on the adjusted daily log-growth rate
+FAV_WEIGHT = 0.6        # weight of the favorites-share nudge
+WEEK_GATE = 0.07        # platform drift below this -> no-breakout week
+DECAY = 0.97            # per-day decay of the projected growth rate
+TARGET_TOTAL = 100000.0  # projected total visits needed to be listed
 MAX_PICKS = 10
-FORECAST_DAYS = 30
+NEW_LAUNCH_DAYS = 5     # at most this many nonzero days -> new launch
+NEW_LAUNCH_MAX = 3      # at most this many new launches in the top 10
+HORIZON_DAYS = 30
 
 
-def _median(values):
-    return statistics.median(values)
-
-
-def _theil_sen(values):
-    """Median pairwise slope of log daily visits; robust to one-day spikes."""
-    logs = [math.log(v) if v > 1 else 0.0 for v in values]
-    n = len(logs)
-    if n < 2:
+def theil_sen(points):
+    """Median pairwise slope of (x, y) points; 0.0 with fewer than 2."""
+    if len(points) < 2:
         return 0.0
     slopes = []
-    for i in range(n):
-        li = logs[i]
-        for j in range(i + 1, n):
-            slopes.append((logs[j] - li) / (j - i))
-    return _median(slopes)
+    for i in range(len(points)):
+        xi, yi = points[i]
+        for j in range(i + 1, len(points)):
+            xj, yj = points[j]
+            if xj != xi:
+                slopes.append((yj - yi) / (xj - xi))
+    if not slopes:
+        return 0.0
+    return statistics.median(slopes)
 
 
-def _project(base, rate):
-    """Sum of 30 projected daily visits starting at `base`, growing at `rate`.
+def log_slope(daily):
+    """Theil-Sen slope of log daily visits, capped by the last-7-day slope."""
+    points = [(i, math.log(v)) for i, v in enumerate(daily) if v > 0]
+    full = theil_sen(points)
+    n = len(daily)
+    recent = [(i, math.log(v)) for i, v in enumerate(daily)
+              if v > 0 and i >= n - 7]
+    if len(recent) >= 2:
+        return min(full, theil_sen(recent))
+    return full
 
-    The growth rate itself decays a little each day, so a hot streak is not
-    extrapolated forever.
-    """
-    total = 0.0
-    day = base
-    shrink = 1.0
-    for _ in range(FORECAST_DAYS):
-        total += day
-        day *= math.exp(rate * shrink)
-        shrink *= GROWTH_DECAY
+
+def spike_base_level(daily):
+    """Pre-spike level of an established game whose daily visits jumped
+    and are now falling, else None. A spike is a single-day jump of
+    more than four times in the last 5 days, with the last day already
+    below the peak reached after the jump. Steady growers never jump
+    that hard in one day (their biggest one-day jumps stay near 2x),
+    so this separates a one-day spike from genuine acceleration.
+    Projecting such a game flat at its spiked level would credit it
+    with visits it will never make; the level it returns to is the
+    median of the days before the jump."""
+    n = len(daily)
+    if n < 6:
+        return None
+    jump_at = None
+    for i in range(max(1, n - 5), n):
+        prev = daily[i - 1]
+        if prev > 0 and daily[i] > 4 * prev:
+            jump_at = i
+    if jump_at is None:
+        return None
+    peak = max(daily[jump_at:])
+    if daily[-1] >= peak:
+        return None
+    before = daily[:jump_at]
+    if not before or max(before) <= 0:
+        return None
+    return float(statistics.median(before))
+
+
+def project_total(visits, level, slope):
+    """Total visits after HORIZON_DAYS days, with the daily growth rate
+    decaying by DECAY each day. Returns visits + projected new visits."""
+    total = float(visits)
+    cum_log = 0.0
+    for t in range(HORIZON_DAYS):
+        cum_log += slope * (DECAY ** t)
+        total += level * math.exp(cum_log)
     return total
 
 
-def _quality(favorites, visits):
-    """Staying-power multiplier for the growth rate, from favorites share."""
-    share = favorites / visits if visits > 0 else 0.0
-    q = 1.0 + FAV_WEIGHT * (share - 0.05) * 10.0
-    if q < 0.5:
-        return 0.5
-    if q > 1.5:
-        return 1.5
-    return q
-
-
-def _score_game(game):
-    """Projected total visits 30 days after the snapshot, or None if ineligible."""
-    visits = game["visits"]
-    if visits >= ELIGIBLE_MAX:
-        return None
-    daily = game["daily_visits"]
-    nonzero = [v for v in daily if v > 0]
-    n_nonzero = len(nonzero)
-    q = _quality(game.get("favorites", 0), visits)
-    if n_nonzero == 0:
-        return float(visits)
-    if n_nonzero == 1:
-        # A single day of history: flat at that day's level.
-        return float(visits + nonzero[0] * FORECAST_DAYS)
-    if n_nonzero <= 5:
-        # New launch: a short rising run is suggestive but weak evidence,
-        # so shrink its slope hard and rank launches behind steady growers.
-        raw = _theil_sen(nonzero)
-        rate = max(0.0, min(YOUNG_CAP, raw)) * (n_nonzero - 1) / (n_nonzero + SHRINK_K) * q
-        base = _median(nonzero[-3:])
-        return float(visits + _project(base, rate))
-    # Steady game: sustained growth is the smaller of the 7-day and 14-day
-    # robust slopes, so a recent surge alone cannot fake a trend.
-    slope7 = _theil_sen(daily[-7:])
-    slope14 = _theil_sen(daily)
-    rate = max(0.0, min(GROWTH_CAP, slope7 if slope7 < slope14 else slope14)) * q
-    base = _median(daily[-7:])
-    if len(daily) >= 5:
-        # Fading spike: the last 5 days peaked far above the last day and
-        # are falling, so the game is flat at its last day's level.
-        last5 = daily[-5:]
-        if max(last5) > FADE_RATIO * max(daily[-1], 1) and _theil_sen(last5) < FADE_SLOPE:
-            rate = 0.0
-            base = float(daily[-1])
-    return float(visits + _project(base, rate))
-
-
-def _platform_drift(games):
-    """Change in the platform's total daily visits, last 7 days vs first 7."""
+def platform_drift(games):
+    """Drift of platform-wide total daily visits over the window:
+    exp(fitted log-slope * (days - 1)) - 1. Negative or near zero means
+    a flat / shrinking platform week."""
     if not games:
         return 0.0
-    first = 0.0
-    last = 0.0
-    for game in games:
-        daily = game["daily_visits"]
-        if len(daily) >= 14:
-            first += sum(daily[:7])
-            last += sum(daily[-7:])
-        elif daily:
-            half = len(daily) // 2
-            first += sum(daily[:half]) or 0.0
-            last += sum(daily[half:]) or 0.0
-    if first <= 0:
+    n = len(games[0].get("daily_visits") or [])
+    if n < 2:
         return 0.0
-    return last / first - 1.0
-
-
-def rank_snapshot(snapshot):
-    """Return the ranked list of game ids for one snapshot dict."""
-    games = snapshot.get("games", [])
-    steady = []
-    young = []
+    totals = [0] * n
     for game in games:
-        if game["visits"] >= ELIGIBLE_MAX:
-            continue
-        projected = _score_game(game)
-        if projected is None:
-            continue
-        entry = (game["id"], projected)
-        if len([v for v in game["daily_visits"] if v > 0]) <= 5:
-            young.append(entry)
-        else:
-            steady.append(entry)
-    steady.sort(key=lambda e: (-e[1], e[0]))
-    young.sort(key=lambda e: (-e[1], e[0]))
-    if len(games) >= MIN_GAMES_FOR_WEEK_GATE and _platform_drift(games) < WEEK_GATE:
+        daily = game.get("daily_visits") or []
+        for i in range(min(n, len(daily))):
+            totals[i] += daily[i]
+    xs = list(range(n))
+    ys = [math.log(t) if t > 0 else 0.0 for t in totals]
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    denom = sum((x - mx) ** 2 for x in xs)
+    if denom == 0:
+        return 0.0
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / denom
+    return math.exp(slope * (n - 1)) - 1.0
+
+
+def rank_snapshot(data):
+    """Return the ranked list of game ids for one snapshot dict."""
+    games = data.get("games") or []
+    if not games:
         return []
-    ranked = steady + young
-    return [gid for gid, projected in ranked if projected >= GATE][:MAX_PICKS]
+    if platform_drift(games) < WEEK_GATE:
+        return []
+
+    eligible = [g for g in games
+                if isinstance(g.get("visits"), (int, float))
+                and g["visits"] < 25000]
+
+    shares = []
+    for g in eligible:
+        visits = g.get("visits") or 0
+        if visits > 0:
+            shares.append((g.get("favorites") or 0) / visits)
+    median_share = statistics.median(shares) if shares else 0.0
+
+    established = []
+    launches = []
+    for g in eligible:
+        daily = g.get("daily_visits") or []
+        visits = g.get("visits") or 0
+        nonzero = sum(1 for v in daily if v > 0)
+        is_launch = nonzero <= NEW_LAUNCH_DAYS
+
+        spike_level = None if is_launch else spike_base_level(daily)
+        if spike_level is not None:
+            slope = 0.0
+            level = spike_level
+        else:
+            slope = log_slope(daily)
+            level = float(statistics.median(daily[-3:])) if daily else 0.0
+            if is_launch:
+                slope *= (nonzero - 1) / (nonzero + 6)
+
+        fav_share = (g.get("favorites") or 0) / visits if visits > 0 else 0.0
+        slope += FAV_WEIGHT * (fav_share - median_share)
+        slope = max(-0.05, min(R_CAP, slope))
+
+        projected = project_total(visits, level, slope)
+        if projected < TARGET_TOTAL:
+            continue
+        entry = (-projected, g["id"])
+        if is_launch:
+            launches.append(entry)
+        else:
+            established.append(entry)
+
+    established.sort()
+    launches.sort()
+    picks = [gid for _, gid in established[:MAX_PICKS]]
+    room = MAX_PICKS - len(picks)
+    picks += [gid for _, gid in launches[:min(NEW_LAUNCH_MAX, room)]]
+    return picks
 
 
-def _process_file(in_path, out_path):
+def run_file(in_path, out_path):
     with open(in_path, "r", encoding="utf-8") as fh:
-        snapshot = json.load(fh)
-    picks = rank_snapshot(snapshot)
+        data = json.load(fh)
+    ranked = rank_snapshot(data)
+    text = json.dumps({"ranked": ranked}) + "\n"
     with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"ranked": picks}))
-    os.chmod(out_path, 0o644)
+        fh.write(text)
 
 
 def main(argv):
-    if len(argv) >= 3:
-        _process_file(argv[1], argv[2])
+    if len(argv) == 3:
+        run_file(argv[1], argv[2])
         return 0
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
     for name in sorted(os.listdir(in_dir)):
-        if name.endswith(".in"):
-            _process_file(
-                os.path.join(in_dir, name),
-                os.path.join(out_dir, name[:-3] + ".out"),
-            )
+        if not name.endswith(".in"):
+            continue
+        stem = name[:-3]
+        run_file(os.path.join(in_dir, name),
+                 os.path.join(out_dir, stem + ".out"))
     return 0
 
 
